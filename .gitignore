@@ -1,0 +1,13 @@
+# This is a source-only repository. Keep local credentials outside it.
+*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/Makefile
+!/host.mk
+!/trust.rs
+!/admin.py
+!/publisher.py
+!/test_admin.py
+!/test_ssh.py
+!/check_kit.py

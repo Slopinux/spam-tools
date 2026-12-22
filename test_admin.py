@@ -1,0 +1,141 @@
+"""Use throwaway keys only; no server or production state."""
+import base64
+import contextlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import admin as a
+
+
+def spam(*args):
+    p = subprocess.run([a.HERE / "spam", *args, "--json"], capture_output=True)
+    if p.returncode:
+        raise RuntimeError((p.stderr or p.stdout).decode()[:600])
+    return json.loads(p.stdout)
+
+
+def test(base, name, sdk, hello):
+    d = base / name
+    d.mkdir()
+    live, keys, work, offline, pub = (d / n for n in ("live", "online", "work", "offline", "pub"))
+    for folder in (keys, work, offline, pub):
+        folder.mkdir(mode=0o700)
+    options = []
+    for role in ["root", *a.ROLES]:
+        f = (keys if role in ("snapshot", "timestamp") else offline) / role
+        spam("key", "generate", f)
+        options += ["--role-key", f"{role}={f}.pub", *a.expiry(role, 400), "--signing-key", f]
+    pin = spam("repo", "create", live, "--name", name, *options)["root_sha256"]
+    config = {name: dict(live=str(live), work=str(work), keys=str(keys), pin=pin)}
+    for role in ["targets", "root"]:
+        spam("key", "generate", offline / f"second-{role}")
+        file = pub / f"{name}-{role}.pub"
+        shutil.copyfile(offline / f"second-{role}.pub", file)
+        shutil.copyfile(file, keys / f"{role}.pub")
+        with (pub / "SHA256SUMS").open("a") as out:
+            print(a.sha(file.read_bytes()), file.name, file=out)
+
+    def cli(action, *args):
+        output = d / "send.json"
+        output.unlink(missing_ok=True)
+        snapshot = d / "snapshot"
+        if snapshot.exists():
+            shutil.rmtree(snapshot)
+        shutil.copytree(live, snapshot, ignore=shutil.ignore_patterns("packages", "recipes"))
+        r = subprocess.run([sys.executable, "-BI", a.HERE / "admin.py", action, name, snapshot, pin, output, *args],
+                           capture_output=True)
+        if r.returncode:
+            raise RuntimeError(r.stderr.decode())
+        return output.read_bytes()
+
+    def refused(data):
+        def hashes():
+            return {file: a.sha(file.read_bytes()) for file in live.rglob("*") if file.is_file()}
+        before = hashes()
+        try:
+            a.receive(config, data)
+        except (ValueError, subprocess.CalledProcessError):
+            assert hashes() == before
+            return
+        raise AssertionError("accepted invalid request")
+
+    client = ["--root", d / "client"]
+    spam("repo", "add", name, live, "--root-sha256", pin, *client)
+    spam("repo", "update", name, *client)
+    spam("key", "generate", offline / "publisher")
+    signed = cli("enrol", offline / "root", pub)
+    wrong = json.loads(signed)
+    doc = json.loads(base64.b64decode(wrong["files"]["root.json"]))
+    doc["signed"] += " "
+    wrong["files"] = a.encode({"root.json": json.dumps(doc).encode()})
+    refused(json.dumps(wrong).encode())
+    a.receive(config, signed)
+    refused(signed)
+    assert a.verify(live, name, pin) == 2
+    spam("repo", "update", name, *client)
+    for v, signer in (("1.0.0", "second-targets"), ("1.0.1", "targets")):
+        version = d / v
+        version.mkdir()
+        sys.path.insert(0, str(hello))
+        from prepare import prepare
+        with contextlib.chdir(hello):
+            prepare(v, sdk, version)
+        opts = ["--sign-key", offline / "publisher", "--output", version]
+        binary = spam("package", version / "tree", *opts)["package"]
+        recipe = spam("package", version / "recipe", "--recipe", *opts)["recipe"]
+        data = cli("publish", offline / signer, offline / "publisher.pub", binary, recipe)
+        bad = json.loads(data)
+        bad["files"]["../forbidden"] = ""
+        refused(json.dumps(bad).encode())
+        bad = json.loads(data)
+        bad["files"] = {k: v for k, v in bad["files"].items() if not k.endswith(".slpkg")}
+        refused(json.dumps(bad).encode())
+        bad = json.loads(data)
+        doc = json.loads(base64.b64decode(bad["files"]["targets.json"]))
+        doc["signed"] += " "
+        bad["files"].update(a.encode({"targets.json": json.dumps(doc).encode()}))
+        refused(json.dumps(bad).encode())
+        a.receive(config, data)
+        refused(data)
+        spam("repo", "update", name, *client)
+        spam("install", "--binary", "slophello", *client)
+        spam("verify", "slophello", *client)
+    a.receive(config, None, renew=name)
+    spam("repo", "update", name, *client)
+    assert len(a.metadata(live)) == 4
+    for v, signer in (("1.0.1", "second-targets"), ("1.0.0", "targets")):
+        a.receive(config, cli("unpublish", offline / signer, f"slophello@{v}", "test withdrawal"))
+        spam("repo", "update", name, *client)
+    assert not a.metadata(live)
+    # Second maintainer can authorise a root-only key rotation independently.
+    spam("key", "generate", offline / "replacement")
+    copy = d / "rotation"
+    shutil.copytree(live, copy)
+    spam("repo", "rotate-key", copy, "--root-sha256", pin, "--role", "root",
+         "--old", offline / "root.pub", "--new", offline / "replacement.pub",
+         "--signing-key", offline / "second-root", *a.expiry("root", 390))
+    a.receive(config, cli("root", copy / "metadata/root/3.json"))
+    assert a.verify(live, name, pin) == 3
+    spam("repo", "update", name, *client)
+    spam("key", "generate", offline / "new-targets")
+    a.receive(config, cli("rotate-targets", offline / "second-targets", offline / "second-root",
+                          offline / "targets.pub", offline / "new-targets.pub"))
+    assert a.verify(live, name, pin) == 4
+    spam("repo", "update", name, *client)
+    a.receive(config, cli("sign", offline / "new-targets"))
+    spam("repo", "update", name, *client)
+    print(name, "OK")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    if not __debug__ or os.getuid() == 0:
+        raise RuntimeError("run as an ordinary user without -O")
+    with tempfile.TemporaryDirectory(dir=a.HERE) as tmp:
+        for ch in a.CHANNELS:
+            test(Path(tmp), ch, Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
