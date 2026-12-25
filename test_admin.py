@@ -41,6 +41,62 @@ def write_sums(out):
         for file in sorted(out.rglob("*")) if file.is_file() and file.name != "SHA256SUMS"))
 
 
+def test_package(d, version, key):
+    """admin.py package: signs an ordinary release, and nothing of one that is only for tests."""
+    def package(release):
+        out = d / f"{release.name}-signed"
+        out.mkdir()
+        r = subprocess.run([sys.executable, "-BI", a.HERE / "admin.py", "package", release, key, out],
+                           capture_output=True, text=True)
+        return r.returncode, r.stderr, sorted(out.iterdir())
+
+    ordinary = prepared(version, d / "ordinary")
+    code, error, archives = package(ordinary)
+    assert code == 0 and [p.suffix for p in archives] in ([".slpkg", ".slrecipe"], [".slrecipe", ".slpkg"]), error
+    # The same bytes as `spam package` signs.
+    assert {p.read_bytes() for p in archives} == {
+        p.read_bytes() for p in version.iterdir() if p.suffix in (".slpkg", ".slrecipe")}
+    binary = prepared(version, d / "binary-only")
+    shutil.rmtree(binary / "recipe")
+    write_sums(binary)
+    code, error, archives = package(binary)
+    assert code == 0 and [p.suffix for p in archives] == [".slpkg"], error
+
+    def refused(case, change, expected, *, line=False):
+        release = prepared(version, d / case, line=line)
+        change(release)
+        code, error, archives = package(release)
+        assert code == 1 and not archives and all(str(e) in error for e in expected(release)), (case, error)
+
+    def listed(release):
+        (release / "TEST-ONLY").write_text("slophello is only for tests (D-265).\n")
+        write_sums(release)
+
+    def missing(release):
+        listed(release)
+        (release / "TEST-ONLY").unlink()
+
+    def there(release):
+        return "slophello is only for tests", f"there is {release / 'TEST-ONLY'}"
+
+    refused("marked", listed, there, line=True)
+    refused("listed", listed, there)
+    refused("unlisted", lambda r: (r / "TEST-ONLY").write_text("x"), there)
+    refused("empty", lambda r: (r / "TEST-ONLY").touch(), there)
+    refused("link", lambda r: (r / "TEST-ONLY").symlink_to("nowhere"), there)
+    refused("directory", lambda r: (r / "TEST-ONLY").mkdir(), there)
+    refused("missing", missing, lambda r: (
+        "slophello is only for tests", f"{r / 'SHA256SUMS'} names TEST-ONLY, which is missing"))
+    # Removed from both: package.toml still says it, also when only one of the two does.
+    refused("removed", lambda r: None, lambda r: (
+        "slophello is only for tests", r / "tree/package.toml"), line=True)
+    refused("recipe-line", lambda r: shutil.copyfile(version / "tree/package.toml", r / "tree/package.toml"),
+            lambda r: ("slophello is only for tests", r / "recipe/package.toml"), line=True)
+    refused("no-sums", lambda r: (r / "SHA256SUMS").unlink(), lambda r: (
+        f"{r / 'SHA256SUMS'}: missing, so this is not a prepared release",))
+    refused("no-recipe", lambda r: shutil.rmtree(r / "recipe"), lambda r: (r / "recipe/package.toml",))
+
+
 def test(base, name, sdk, hello):
     d = base / name
     d.mkdir()
@@ -148,6 +204,10 @@ def test(base, name, sdk, hello):
         refused(json.dumps(bad).encode())
         a.receive(config, data)
         refused(data)
+        if name == "dev" and v == "1.0.0":
+            packages = d / "packages"
+            packages.mkdir()
+            test_package(packages, version, offline / "publisher")
         spam("repo", "update", name, *client)
         spam("install", "--binary", "slophello", *client)
         spam("verify", "slophello", *client)
