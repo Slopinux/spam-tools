@@ -1,4 +1,5 @@
 """Use throwaway keys only; no server or production state."""
+import argparse
 import base64
 import contextlib
 import json
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 
 import admin as a
 
@@ -17,6 +19,26 @@ def spam(*args):
     if p.returncode:
         raise RuntimeError((p.stderr or p.stdout).decode()[:600])
     return json.loads(p.stdout)
+
+
+LINE = "# Only for tests: no official channel may have this package (D-265).\n"
+
+
+def prepared(version, out, *, line=False):
+    """The inputs in the directory version, with SHA256SUMS as release.py writes it."""
+    shutil.copytree(version, out, ignore=shutil.ignore_patterns("*.slpkg", "*.slrecipe"))
+    if line:
+        for part in ("tree", "recipe"):
+            file = out / part / "package.toml"
+            file.write_text(LINE + file.read_text())
+    write_sums(out)
+    return out
+
+
+def write_sums(out):
+    (out / "SHA256SUMS").write_text("".join(
+        f"{a.sha(file.read_bytes())}  {file.relative_to(out)}\n"
+        for file in sorted(out.rglob("*")) if file.is_file() and file.name != "SHA256SUMS"))
 
 
 def test(base, name, sdk, hello):
@@ -53,14 +75,14 @@ def test(base, name, sdk, hello):
             raise RuntimeError(r.stderr.decode())
         return output.read_bytes()
 
-    def refused(data):
+    def refused(data, message=""):
         def hashes():
             return {file: a.sha(file.read_bytes()) for file in live.rglob("*") if file.is_file()}
         before = hashes()
         try:
             a.receive(config, data)
-        except (ValueError, subprocess.CalledProcessError):
-            assert hashes() == before
+        except (ValueError, subprocess.CalledProcessError) as error:
+            assert hashes() == before and message in str(error), error
             return
         raise AssertionError("accepted invalid request")
 
@@ -88,6 +110,30 @@ def test(base, name, sdk, hello):
         opts = ["--sign-key", offline / "publisher", "--output", version]
         binary = spam("package", version / "tree", *opts)["package"]
         recipe = spam("package", version / "recipe", "--recipe", *opts)["recipe"]
+        # Signed by hand with `spam package`, a package that is only for tests has no file
+        # TEST-ONLY any more, but still the line. Each archive is refused alone too.
+        marked = prepared(version, d / f"{v}-marked", line=True)
+        marked_binary = spam("package", marked / "tree", "--sign-key", offline / "publisher",
+                             "--output", marked)["package"]
+        marked_recipe = spam("package", marked / "recipe", "--recipe", "--sign-key", offline / "publisher",
+                             "--output", marked)["recipe"]
+        for archives in ([marked_binary, recipe], [binary, marked_recipe]):
+            wrong = next(path for path in archives if str(marked) in path)
+            try:
+                # The key does not exist: the refusal comes before anything is signed.
+                cli("publish", offline / "no-key", offline / "publisher.pub", *archives)
+            except RuntimeError as error:
+                assert f"slophello is only for tests, so no channel may have it: package.toml in {wrong}" \
+                    in str(error), error
+            else:
+                raise AssertionError("prepared a release that is only for tests")
+            assert not (d / "send.json").exists()
+            # The receiver refuses it too, if older tools signed it.
+            with mock.patch.object(a, "refuse_marked_archive"):
+                old = a.request(argparse.Namespace(
+                    action="publish", channel=name, repo=d / "snapshot", pin=pin, key=offline / signer,
+                    publisher=offline / "publisher.pub", archives=[Path(path) for path in archives]))
+            refused(old, "slophello is only for tests")
         data = cli("publish", offline / signer, offline / "publisher.pub", binary, recipe)
         bad = json.loads(data)
         bad["files"]["../forbidden"] = ""

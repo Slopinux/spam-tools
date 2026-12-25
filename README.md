@@ -44,8 +44,8 @@ Use fresh build directories when changing compilers.
 `make check` exercises all four channels in temporary directories. It adds a
 second maintainer, publishes two signed package/recipe pairs, installs and
 verifies them with SPAM, withdraws both versions, rotates keys and renews metadata.
-Invalid signatures, missing archives, invalid paths and replays must fail without
-changing live files. The expected rejections print diagnostics to stderr.
+Invalid signatures, missing archives, invalid paths, replays and packages that are
+only for tests must fail without changing live files. The expected rejections print diagnostics to stderr.
 
 `make check-ssh` additionally requires OpenSSH client and server tools and
 `/usr/bin/python3`. It starts a short-lived, unprivileged `sshd` on loopback,
@@ -83,6 +83,15 @@ There are two distinct decisions for a `slophello` release:
    `dev` targets key. The package and recipe keep their original signatures.
    The receiver checks the signed change and supplies `snapshot` and `timestamp`.
    A GitHub Release alone does not publish to `dev`.
+
+### Packages that are only for tests
+
+Some Slopinux programs are only for its tests, and no channel may have them (D-265 in the
+[decisions](https://github.com/Slopinux/slopinux/blob/main/docs/DECISIONS.md)). Their
+`package.toml` has a comment line that starts with `# Only for tests`. SPAM signs that file
+unchanged into the package and the recipe, so the line is still there after signing.
+`admin.py publish` refuses such an archive before it signs `targets`, and the receiver
+refuses it again. An archive without the line looks like any other.
 
 ### Example for an authorised maintainer
 

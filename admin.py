@@ -21,6 +21,9 @@ CHANNELS = ("core", "extra", "community", "dev")
 HEX = re.compile(r"[a-f0-9]{64}")
 MAX = 64 * 1024 * 1024
 ROLES = ["targets", "snapshot", "timestamp"]
+# release.py of Slopinux/slopinux requires a comment line in package.toml that starts like this
+# if a package is only for tests (D-265).
+TEST_ONLY_LINE = "# Only for tests"
 
 
 def require(condition, message):
@@ -34,6 +37,32 @@ def sha(data):
 
 def signed(path):
     return json.loads(json.loads(path.read_bytes())["signed"])
+
+
+def refuse_marked(manifest, place):
+    """Refuse a package whose package.toml says it is only for tests."""
+    found = None
+    if any(line.strip().startswith(TEST_ONLY_LINE) for line in manifest.splitlines()):
+        found = f"{place} has the line '{TEST_ONLY_LINE}...'"
+    name = re.search(r'^\s*name\s*=\s*"([\w.+-]+)"', manifest, re.M)
+    require(not found, f"{name[1] if name else 'this package'} is only for tests, "
+                       f"so no channel may have it: {found}")
+
+
+def refuse_marked_archive(data, place):
+    """The same for a signed archive: SPAM signs package.toml unchanged into both formats."""
+    try:
+        if data.startswith(b"SLPKG\0\r\n"):
+            size = int.from_bytes(data[16:24], "little")
+            manifest = json.loads(data[32:32 + size], object_pairs_hook=unique)["package"]
+        else:
+            require(data.startswith(b"SLREC\x01\r\n"), "unknown format")
+            size = int.from_bytes(data[8:12], "little")
+            manifest = data[12:12 + size].decode()
+        require(isinstance(manifest, str), "not a text")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"{place}: cannot read its package.toml: {exc}") from exc
+    refuse_marked(manifest, f"package.toml in {place}")
 
 
 def verify(repo, channel, pin):
@@ -121,6 +150,7 @@ def request(args):
                 for path in args.archives:
                     require(path.suffix in (".slpkg", ".slrecipe"), "file type")
                     data = path.read_bytes()
+                    refuse_marked_archive(data, path)
                     name = sha(data) + path.suffix
                     archives[name] = data
                     (Path(tmp) / name).write_bytes(data)
@@ -175,6 +205,7 @@ def decode(data):
             require(len(items[name]) <= 8 * 1024 * 1024, "metadata too large")
         else:
             require(name.split(".")[0] == sha(items[name]), "archive hash mismatch")
+            refuse_marked_archive(items[name], name)
     return body
 
 
