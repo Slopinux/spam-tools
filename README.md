@@ -45,7 +45,8 @@ Use fresh build directories when changing compilers.
 second maintainer, publishes two signed package/recipe pairs, installs and
 verifies them with SPAM, withdraws both versions, rotates keys and renews metadata.
 Invalid signatures, missing archives, invalid paths, replays and packages that are
-only for tests must fail without changing live files. The expected rejections print diagnostics to stderr.
+only for tests must fail without changing live files. The expected rejections print
+diagnostics to stderr.
 
 `make check-ssh` additionally requires OpenSSH client and server tools and
 `/usr/bin/python3`. It starts a short-lived, unprivileged `sshd` on loopback,
