@@ -1,4 +1,5 @@
 """Use throwaway keys only; no server or production state."""
+import argparse
 import base64
 import contextlib
 import json
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 
 import admin as a
 
@@ -17,6 +19,91 @@ def spam(*args):
     if p.returncode:
         raise RuntimeError((p.stderr or p.stdout).decode()[:600])
     return json.loads(p.stdout)
+
+
+LINE = "# Only for tests: no official channel may have this package (D-265).\n"
+
+
+def prepared(version, out, *, line=False):
+    """The inputs in the directory version, with SHA256SUMS as release.py writes it."""
+    shutil.copytree(version, out, ignore=shutil.ignore_patterns("*.slpkg", "*.slrecipe"))
+    if line:
+        for part in ("tree", "recipe"):
+            file = out / part / "package.toml"
+            file.write_text(LINE + file.read_text())
+    write_sums(out)
+    return out
+
+
+def write_sums(out):
+    (out / "SHA256SUMS").write_text("".join(
+        f"{a.sha(file.read_bytes())}  {file.relative_to(out)}\n"
+        for file in sorted(out.rglob("*")) if file.is_file() and file.name != "SHA256SUMS"))
+
+
+def test_package(d, version, key):
+    """admin.py package: signs an ordinary release, and nothing of one that is only for tests."""
+    def package(release):
+        out = d / f"{release.name}-signed"
+        out.mkdir()
+        r = subprocess.run([sys.executable, "-BI", a.HERE / "admin.py", "package", release, key, out],
+                           capture_output=True, text=True)
+        return r.returncode, r.stderr, sorted(out.iterdir())
+
+    ordinary = prepared(version, d / "ordinary")
+    code, error, archives = package(ordinary)
+    assert code == 0 and [p.suffix for p in archives] in ([".slpkg", ".slrecipe"], [".slrecipe", ".slpkg"]), error
+    # The same bytes as `spam package` signs.
+    assert {p.read_bytes() for p in archives} == {
+        p.read_bytes() for p in version.iterdir() if p.suffix in (".slpkg", ".slrecipe")}
+    binary = prepared(version, d / "binary-only")
+    shutil.rmtree(binary / "recipe")
+    write_sums(binary)
+    code, error, archives = package(binary)
+    assert code == 0 and [p.suffix for p in archives] == [".slpkg"], error
+    # A file of the package may have the mark's name in its own, or be called so in a directory.
+    named = prepared(version, d / "named")
+    for name in ("TEST-ONLY-NOTES.txt", "TEST-ONLY"):
+        file = named / "tree/payload/share/doc" / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("a text\n")
+    write_sums(named)
+    code, error, archives = package(named)
+    assert code == 0 and len(archives) == 2, error
+
+    def refused(case, change, expected, *, line=False):
+        release = prepared(version, d / case, line=line)
+        change(release)
+        code, error, archives = package(release)
+        assert code == 1 and not archives and all(str(e) in error for e in expected(release)), (case, error)
+
+    def listed(release):
+        (release / "TEST-ONLY").write_text("slophello is only for tests (D-265).\n")
+        write_sums(release)
+
+    def missing(release):
+        listed(release)
+        (release / "TEST-ONLY").unlink()
+
+    def there(release):
+        return "slophello is only for tests", f"there is {release / 'TEST-ONLY'}"
+
+    refused("marked", listed, there, line=True)
+    refused("listed", listed, there)
+    refused("unlisted", lambda r: (r / "TEST-ONLY").write_text("x"), there)
+    refused("empty", lambda r: (r / "TEST-ONLY").touch(), there)
+    refused("link", lambda r: (r / "TEST-ONLY").symlink_to("nowhere"), there)
+    refused("directory", lambda r: (r / "TEST-ONLY").mkdir(), there)
+    refused("missing", missing, lambda r: (
+        "slophello is only for tests", f"{r / 'SHA256SUMS'} names TEST-ONLY, which is missing"))
+    # Removed from both: package.toml still says it, also when only one of the two does.
+    refused("removed", lambda r: None, lambda r: (
+        "slophello is only for tests", r / "tree/package.toml"), line=True)
+    refused("recipe-line", lambda r: shutil.copyfile(version / "tree/package.toml", r / "tree/package.toml"),
+            lambda r: ("slophello is only for tests", r / "recipe/package.toml"), line=True)
+    refused("no-sums", lambda r: (r / "SHA256SUMS").unlink(), lambda r: (
+        f"{r / 'SHA256SUMS'}: missing, so this is not a prepared release",))
+    refused("no-recipe", lambda r: shutil.rmtree(r / "recipe"), lambda r: (r / "recipe/package.toml",))
 
 
 def test(base, name, sdk, hello):
@@ -53,14 +140,14 @@ def test(base, name, sdk, hello):
             raise RuntimeError(r.stderr.decode())
         return output.read_bytes()
 
-    def refused(data):
+    def refused(data, message=""):
         def hashes():
             return {file: a.sha(file.read_bytes()) for file in live.rglob("*") if file.is_file()}
         before = hashes()
         try:
             a.receive(config, data)
-        except (ValueError, subprocess.CalledProcessError):
-            assert hashes() == before
+        except (ValueError, subprocess.CalledProcessError) as error:
+            assert hashes() == before and message in str(error), error
             return
         raise AssertionError("accepted invalid request")
 
@@ -88,6 +175,30 @@ def test(base, name, sdk, hello):
         opts = ["--sign-key", offline / "publisher", "--output", version]
         binary = spam("package", version / "tree", *opts)["package"]
         recipe = spam("package", version / "recipe", "--recipe", *opts)["recipe"]
+        # Signed by hand with `spam package`, a package that is only for tests has no file
+        # TEST-ONLY any more, but still the line. Each archive is refused alone too.
+        marked = prepared(version, d / f"{v}-marked", line=True)
+        marked_binary = spam("package", marked / "tree", "--sign-key", offline / "publisher",
+                             "--output", marked)["package"]
+        marked_recipe = spam("package", marked / "recipe", "--recipe", "--sign-key", offline / "publisher",
+                             "--output", marked)["recipe"]
+        for archives in ([marked_binary, recipe], [binary, marked_recipe]):
+            wrong = next(path for path in archives if str(marked) in path)
+            try:
+                # The key does not exist: the refusal comes before anything is signed.
+                cli("publish", offline / "no-key", offline / "publisher.pub", *archives)
+            except RuntimeError as error:
+                assert f"slophello is only for tests, so no channel may have it: package.toml in {wrong}" \
+                    in str(error), error
+            else:
+                raise AssertionError("prepared a release that is only for tests")
+            assert not (d / "send.json").exists()
+            # The receiver refuses it too, if older tools signed it.
+            with mock.patch.object(a, "refuse_marked_archive"):
+                old = a.request(argparse.Namespace(
+                    action="publish", channel=name, repo=d / "snapshot", pin=pin, key=offline / signer,
+                    publisher=offline / "publisher.pub", archives=[Path(path) for path in archives]))
+            refused(old, "slophello is only for tests")
         data = cli("publish", offline / signer, offline / "publisher.pub", binary, recipe)
         bad = json.loads(data)
         bad["files"]["../forbidden"] = ""
@@ -102,6 +213,10 @@ def test(base, name, sdk, hello):
         refused(json.dumps(bad).encode())
         a.receive(config, data)
         refused(data)
+        if name == "dev" and v == "1.0.0":
+            packages = d / "packages"
+            packages.mkdir()
+            test_package(packages, version, offline / "publisher")
         spam("repo", "update", name, *client)
         spam("install", "--binary", "slophello", *client)
         spam("verify", "slophello", *client)

@@ -21,6 +21,10 @@ CHANNELS = ("core", "extra", "community", "dev")
 HEX = re.compile(r"[a-f0-9]{64}")
 MAX = 64 * 1024 * 1024
 ROLES = ["targets", "snapshot", "timestamp"]
+# How release.py of Slopinux/slopinux marks a release that is only for tests (D-265): a file
+# beside the package and the recipe, and a comment line in package.toml, which starts like this.
+TEST_ONLY = "TEST-ONLY"
+TEST_ONLY_LINE = "# Only for tests"
 
 
 def require(condition, message):
@@ -34,6 +38,51 @@ def sha(data):
 
 def signed(path):
     return json.loads(json.loads(path.read_bytes())["signed"])
+
+
+def refuse_marked(manifest, place, found=None):
+    """Refuse a package whose package.toml, or what was found beside it, says it is only for tests."""
+    if any(line.strip().startswith(TEST_ONLY_LINE) for line in manifest.splitlines()):
+        found = found or f"{place} has the line '{TEST_ONLY_LINE}...'"
+    name = re.search(r'^\s*name\s*=\s*"([\w.+-]+)"', manifest, re.M)
+    require(not found, f"{name[1] if name else 'this package'} is only for tests, "
+                       f"so no channel may have it: {found}")
+
+
+def refuse_marked_archive(data, place):
+    """The same for a signed archive: SPAM signs package.toml unchanged into both formats."""
+    try:
+        if data.startswith(b"SLPKG\0\r\n"):
+            size = int.from_bytes(data[16:24], "little")
+            manifest = json.loads(data[32:32 + size], object_pairs_hook=unique)["package"]
+        else:
+            require(data.startswith(b"SLREC\x01\r\n"), "unknown format")
+            size = int.from_bytes(data[8:12], "little")
+            manifest = data[12:12 + size].decode()
+        require(isinstance(manifest, str), "not a text")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError(f"{place}: cannot read its package.toml: {exc}") from exc
+    refuse_marked(manifest, f"package.toml in {place}")
+
+
+def package(args):
+    """Sign the package and the recipe of a directory that release.py prepared."""
+    release, sums = args.release, args.release / "SHA256SUMS"
+    require(sums.is_file(), f"{sums}: missing, so this is not a prepared release")
+    listed = sums.read_text()
+    parts = [release / "tree"]
+    if "  recipe/" in listed or os.path.lexists(release / "recipe"):
+        parts.append(release / "recipe")
+    mark, found = release / TEST_ONLY, None
+    if os.path.lexists(mark):  # whatever it is, listed or not
+        found = f"there is {mark}"
+    elif any(line.partition("  ")[2] == TEST_ONLY for line in listed.splitlines()):
+        found = f"{sums} names {TEST_ONLY}, which is missing"
+    for part in parts:
+        refuse_marked((part / "package.toml").read_text(), part / "package.toml", found)
+    for part in parts:
+        subprocess.run([HERE / "spam", "package", part, *(["--recipe"] if part.name == "recipe" else []),
+                        "--sign-key", args.key, "--output", args.output], check=True, timeout=90)
 
 
 def verify(repo, channel, pin):
@@ -121,6 +170,7 @@ def request(args):
                 for path in args.archives:
                     require(path.suffix in (".slpkg", ".slrecipe"), "file type")
                     data = path.read_bytes()
+                    refuse_marked_archive(data, path)
                     name = sha(data) + path.suffix
                     archives[name] = data
                     (Path(tmp) / name).write_bytes(data)
@@ -175,6 +225,7 @@ def decode(data):
             require(len(items[name]) <= 8 * 1024 * 1024, "metadata too large")
         else:
             require(name.split(".")[0] == sha(items[name]), "archive hash mismatch")
+            refuse_marked_archive(items[name], name)
     return body
 
 
@@ -352,8 +403,14 @@ def main():
         if action == "unpublish":
             p.add_argument("package")
             p.add_argument("reason")
+    p = sub.add_parser("package")
+    p.add_argument("release", type=Path, help="directory with tree/, recipe/ and SHA256SUMS")
+    p.add_argument("key", type=Path)
+    p.add_argument("output", type=Path, help="existing directory for the signed archives")
     args = parser.parse_args()
-    if args.action == "snapshot":
+    if args.action == "package":
+        package(args)
+    elif args.action == "snapshot":
         snapshot(args.url, args.channel, args.pin, args.repo.resolve())
     else:
         data = request(args)

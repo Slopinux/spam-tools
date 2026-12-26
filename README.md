@@ -44,8 +44,9 @@ Use fresh build directories when changing compilers.
 `make check` exercises all four channels in temporary directories. It adds a
 second maintainer, publishes two signed package/recipe pairs, installs and
 verifies them with SPAM, withdraws both versions, rotates keys and renews metadata.
-Invalid signatures, missing archives, invalid paths and replays must fail without
-changing live files. The expected rejections print diagnostics to stderr.
+Invalid signatures, missing archives, invalid paths, replays and packages that are
+only for tests must fail without changing live files. The expected rejections print
+diagnostics to stderr.
 
 `make check-ssh` additionally requires OpenSSH client and server tools and
 `/usr/bin/python3`. It starts a short-lived, unprivileged `sshd` on loopback,
@@ -83,6 +84,30 @@ There are two distinct decisions for a `slophello` release:
    `dev` targets key. The package and recipe keep their original signatures.
    The receiver checks the signed change and supplies `snapshot` and `timestamp`.
    A GitHub Release alone does not publish to `dev`.
+
+### Packages that are only for tests
+
+Some Slopinux programs are only for its tests, and no channel may have them (D-265 in the
+[decisions](https://github.com/Slopinux/slopinux/blob/main/docs/DECISIONS.md)). Their
+`package.toml` has a comment line that starts with `# Only for tests`. SPAM signs that file
+unchanged into the package and the recipe, so the line is still there after signing.
+Their prepared release also has a file `TEST-ONLY`, which signing leaves behind.
+
+`admin.py package` signs the `tree/` and `recipe/` of a prepared release, with the same
+result as `spam package`. It refuses, before it signs anything, if `TEST-ONLY` is there in
+any form, if `SHA256SUMS` names it although it is missing, or if a `package.toml` has the line.
+It does not compare the other files with `SHA256SUMS`: `release.py try` does.
+`admin.py publish` refuses such an archive before it signs `targets`, and the receiver
+refuses it again. An archive without the line looks like any other.
+
+### Signing a prepared release
+
+For a project whose CI holds no key, a maintainer signs the directory that its
+`make release` wrote. `release` has `tree/`, `SHA256SUMS` and usually `recipe/`; `signed` must exist.
+
+```sh
+python3 -IB admin.py package release "$PACKAGE_KEY" signed
+```
 
 ### Example for an authorised maintainer
 
