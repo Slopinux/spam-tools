@@ -76,7 +76,7 @@ def package(args):
     mark, found = release / TEST_ONLY, None
     if os.path.lexists(mark):  # whatever it is, listed or not
         found = f"there is {mark}"
-    elif TEST_ONLY in listed:
+    elif any(line.partition("  ")[2] == TEST_ONLY for line in listed.splitlines()):
         found = f"{sums} names {TEST_ONLY}, which is missing"
     for part in parts:
         refuse_marked((part / "package.toml").read_text(), part / "package.toml", found)

@@ -61,6 +61,15 @@ def test_package(d, version, key):
     write_sums(binary)
     code, error, archives = package(binary)
     assert code == 0 and [p.suffix for p in archives] == [".slpkg"], error
+    # A file of the package may have the mark's name in its own, or be called so in a directory.
+    named = prepared(version, d / "named")
+    for name in ("TEST-ONLY-NOTES.txt", "TEST-ONLY"):
+        file = named / "tree/payload/share/doc" / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("a text\n")
+    write_sums(named)
+    code, error, archives = package(named)
+    assert code == 0 and len(archives) == 2, error
 
     def refused(case, change, expected, *, line=False):
         release = prepared(version, d / case, line=line)
