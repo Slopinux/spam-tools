@@ -1,10 +1,10 @@
 """Use throwaway keys only; no server or production state."""
 import argparse
 import base64
-import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +21,21 @@ def spam(*args):
     if p.returncode:
         raise RuntimeError((p.stderr or p.stdout).decode()[:600])
     return json.loads(p.stdout)
+
+
+def prepared_release(tools, hello, d, version):
+    """A release of slophello, as CI of its repository prepares it with the SDK's release.py. The
+    program is the one that SPAM's own tests use."""
+    source = d / "hello"
+    if not source.exists():
+        shutil.copytree(hello, source, ignore=shutil.ignore_patterns(".git", "build", "sdk"))
+        (source / "build").mkdir()
+        shutil.copy2(tools / "build/bin/slophello", source / "build/slophello")
+    sources = ["LICENSE", *(str(p.relative_to(source)) for p in sorted((source / "slophello").glob("*.[ch]")))]
+    subprocess.run([sys.executable, "-BI", tools / "sdk/release.py", "prepare", "recipe", version, f"build/{version}",
+                    "--sources", *sources, "--programs", "bin/slophello=build/slophello"],
+                   cwd=source, check=True, stdout=subprocess.DEVNULL)
+    return source / "build" / version
 
 
 LINE = "# Only for tests: no official channel may have this package (D-265).\n"
@@ -72,6 +87,19 @@ def test_package(d, version, key):
     write_sums(named)
     code, error, archives = package(named)
     assert code == 0 and len(archives) == 2, error
+    # A package without files, such as slopbase: only package.toml, which names other packages.
+    group = d / "group"
+    (group / "tree").mkdir(parents=True)
+    (group / "tree/package.toml").write_text(
+        '[package]\nname = "group"\nversion = "1.0.0"\ndescription = "Installs slophello"\nlicense = "MIT"\n'
+        'maintainer = "Slopinux"\narchitecture = ["x86_64"]\n\n[dependencies]\nruntime = ["slophello"]\n'
+        'build = []\noptional = []\n')
+    write_sums(group)
+    code, error, archives = package(group)
+    assert code == 0 and [p.suffix for p in archives] == [".slpkg"], error
+    state = ["--root", d / "group-state"]
+    spam("install", archives[0], "--with", next(version.glob("*.slpkg")), "--key", f"{key}.pub", *state)
+    assert {p["name"] for p in spam("list", *state)} == {"group", "slophello"}
 
     def refused(case, change, expected, *, line=False):
         release = prepared(version, d / case, line=line)
@@ -269,7 +297,14 @@ def test_medium_refusals(d, live, config, name, pin, offline):
     a.receive(copied, None, renew=name, medium=here / "medium.tar")
 
 
-def test(base, name, sdk, hello):
+def test_mark(tools):
+    """The line that release.py writes is the one that admin.py refuses."""
+    text = (tools / "sdk/release.py").read_text()
+    assert re.search(r'^TEST_ONLY_LINE = "(.*)"$', text, re.M)[1] + "\n" == LINE and LINE.startswith(a.TEST_ONLY_LINE)
+    assert re.search(r'^TEST_ONLY = "(.*)"$', text, re.M)[1] == a.TEST_ONLY
+
+
+def test(base, name, tools, hello):
     d = base / name
     d.mkdir()
     live, keys, work, offline, pub = (d / n for n in ("live", "online", "work", "offline", "pub"))
@@ -329,12 +364,7 @@ def test(base, name, sdk, hello):
     assert a.verify(live, name, pin) == 2
     spam("repo", "update", name, *client)
     for v, signer in (("1.0.0", "second-targets"), ("1.0.1", "targets")):
-        version = d / v
-        version.mkdir()
-        sys.path.insert(0, str(hello))
-        from prepare import prepare
-        with contextlib.chdir(hello):
-            prepare(v, sdk, version)
+        version = prepared_release(tools, hello, d, v)
         opts = ["--sign-key", offline / "publisher", "--output", version]
         binary = spam("package", version / "tree", *opts)["package"]
         recipe = spam("package", version / "recipe", "--recipe", *opts)["recipe"]
@@ -417,6 +447,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     if not __debug__ or os.getuid() == 0:
         raise RuntimeError("run as an ordinary user without -O")
+    test_mark(Path(sys.argv[1]).resolve())
     with tempfile.TemporaryDirectory(dir=a.HERE) as tmp:
         for ch in a.CHANNELS:
             test(Path(tmp), ch, Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())

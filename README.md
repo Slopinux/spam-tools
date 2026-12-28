@@ -7,7 +7,7 @@ release cycle with disposable keys. No production credentials are needed.
 | File in the toolkit | Source |
 | --- | --- |
 | `spam-trust` | [trust.rs](trust.rs), linked against the SPAM library using [host.mk](host.mk) |
-| `spam` | [SPAM CLI and library](https://github.com/Slopinux/slopinux/tree/4b13e25ecb46fe40477cdc6831c329b4dbd200f3/spam), built by the distribution Makefile |
+| `spam` | [SPAM 0.2.0](https://github.com/Slopinux/spam/tree/v0.2.0), the program and its library, built by its own Makefile |
 | `admin.py` | [Offline release preparation and receiver](admin.py) |
 | `publisher.py` | [Online metadata download and SSH submission](publisher.py) |
 
@@ -19,7 +19,7 @@ keys, signed requests and deployment settings outside this checkout.
 
 Use an ordinary user on x86-64 Linux. Install Git, GNU Make, GCC, GNU binutils,
 Python 3.11+ and Rust (stable 1.96+ with `x86_64-unknown-linux-gnu`). See the
-[distribution build dependencies](https://github.com/Slopinux/slopinux/blob/4b13e25ecb46fe40477cdc6831c329b4dbd200f3/docs/DEPENDENCIES.md).
+[distribution build dependencies](https://github.com/Slopinux/slopinux/blob/main/docs/DEPENDENCIES.md).
 Use a private working directory without spaces, on a filesystem that supports
 `O_TMPFILE`, hard links and atomic directory exchange. Start with a clean clone.
 
@@ -32,18 +32,21 @@ make -j4 check
 
 `make deps` fetches these revisions under `build/`:
 
-* `Slopinux/slopinux` — `4b13e25ecb46fe40477cdc6831c329b4dbd200f3`
-* `Slopinux/slophello` — `71c5971816bef37f2ef4f4185ac8153037c3e382` (test inputs only)
+* `Slopinux/spam`, the commit of the release v0.2.0: `SPAM_REV` in the [Makefile](Makefile)
+* `Slopinux/slophello`: `HELLO_REV` there (test inputs only)
+
+It also fetches what SPAM pins: the SDK (`sdk.lock`) and the TLS library (`sloptls.lock`).
 
 Inspect the pinned sources before building. `make` alone builds and audits
-`./spam` and `./spam-trust`. For offline builds, pass `SRC=/path/to/slopinux`
-and, for the tests, `HELLO=/path/to/slophello` at those revisions. Use dedicated
-checkouts: Make writes build products to the distribution's `build/` directory.
+`./spam` and `./spam-trust`. For offline builds, pass `SPAM=/path/to/spam`
+and, for the tests, `HELLO=/path/to/slophello` at those revisions, and run `make` once in the
+first one while there is a network. Use dedicated
+checkouts: Make writes build products to SPAM's `build/` directory.
 Use fresh build directories when changing compilers.
 
 `make check` exercises all four channels in temporary directories. It adds a
-second maintainer, publishes two signed package/recipe pairs, installs and
-verifies them with SPAM, makes a medium, withdraws both versions, rotates keys and renews metadata.
+second maintainer, publishes two signed package/recipe pairs, which the SDK's `release.py`
+prepares as for a real release, installs and verifies them with SPAM, makes a medium, withdraws both versions, rotates keys and renews metadata.
 Invalid signatures, missing archives, invalid paths, replays and packages that are
 only for tests must fail without changing live files. The expected rejections print
 diagnostics to stderr.
@@ -64,11 +67,9 @@ supplied programs. It compares bytes, so compiler, linker and toolchain builds
 matter. The original build used `rustc 1.100.1 (20ddd0171 2026-11-25)`,
 GCC 16.2.1 (20260810) and GNU binutils 2.47.
 
-The first `spam-trust` binary contains an absolute Rust panic location.
-New builds remap it to `spam-tools/trust.rs`. For the known original binary,
-[check_kit.py](check_kit.py) verifies the binary digest, extracts its filename
-label, rebuilds with that label, compares the complete executable and rebuilds
-with the portable label. Run this separately from other builds in the same tree.
+A toolkit from before this version has another `spam` and `spam-trust`, built from
+Slopinux/slopinux. Compare it in a checkout of the commit
+[d5f713d4](https://github.com/Slopinux/spam-tools/tree/d5f713d4).
 Matching bytes establish correspondence to these sources on that toolchain;
 they do not establish that the signing code is secure.
 
@@ -76,9 +77,9 @@ they do not establish that the signing code is secure.
 
 There are two distinct decisions for a `slophello` release:
 
-1. The [tag workflow](https://github.com/Slopinux/slophello/blob/71c5971816bef37f2ef4f4185ac8153037c3e382/.github/workflows/release.yml#L51-L99)
-   signs the binary package and recipe with the project's publisher key and
-   attaches them to a GitHub Release.
+1. CI of the project's tag prepares the unsigned package and recipe and tries them with
+   throwaway keys. It holds no real key. A maintainer checks the files and signs them with
+   the project's publisher key ([how](#signing-a-prepared-release)).
 2. To include them in the SPAM `dev` channel, **one** authorised maintainer
    reviews the pair and signs the updated `targets` metadata with their own
    `dev` targets key. The package and recipe keep their original signatures.
@@ -102,8 +103,7 @@ refuses it again. An archive without the line looks like any other.
 
 ### Signing a prepared release
 
-For a project whose CI holds no key, a maintainer signs the directory that its
-`make release` wrote. `release` has `tree/`, `SHA256SUMS` and usually `recipe/`; `signed` must exist.
+A maintainer signs the directory that the project's `make release` wrote, in CI for its tag. `release` has `tree/`, `SHA256SUMS` and usually `recipe/`; `signed` must exist.
 
 ```sh
 python3 -IB admin.py package release "$PACKAGE_KEY" signed
