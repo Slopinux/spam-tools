@@ -241,6 +241,30 @@ def test_medium_refusals(d, live, config, name, pin, offline):
     for place in ("live", "live/metadata", "alias", "alias/..", "work", "other-live", "other-alias"):
         refused(here, copied, here / place / "medium.tar", "a directory of a channel")
     refused(here, copied, here / "missing/medium.tar", "No such file or directory")
+    for name_missing in ("", f"{here}/new/", f"{here}/new/medium.tar/"):
+        refused(here, copied, name_missing, "the medium needs the name of a new file")
+
+    # The same through the command line, as the server's operator calls it. An unset variable in
+    # quotes gives an empty name, which must not renew the channel and then say OK.
+    kit = here / "kit"
+    kit.mkdir()
+    for program in ("spam", "spam-trust"):
+        shutil.copy2(a.HERE / program, kit)
+    (kit / "admin.py").write_text((a.HERE / "admin.py").read_text().replace("/etc/spam-admin/", f"{kit}/"))
+    (kit / "channels.json").write_text(json.dumps(copied))
+
+    def command(*args):
+        r = subprocess.run([sys.executable, "-BI", kit / "admin.py", *args], capture_output=True, text=True, cwd=here)
+        return r.returncode, r.stdout, r.stderr
+
+    def trees():
+        return {path: path.read_bytes() for tree in ("live", "work") for path in (here / tree).rglob("*") if path.is_file()}
+    before = trees()
+    for args in (("medium", name, ""), ("medium", name), ("medium", "", here / "medium.tar"), ("renew", "")):
+        code, out, error = command(*args)
+        assert code == 1 and not out and error.startswith("Error: ") and trees() == before, (args, code, out, error)
+    assert command("renew", name) == (0, f"OK {name}\n", "") and trees() != before
+    assert command("medium", name, here / "by-command.tar")[0] == 0 and (here / "by-command.tar").is_file()
     a.receive(copied, None, renew=name)
     a.receive(copied, None, renew=name, medium=here / "medium.tar")
 

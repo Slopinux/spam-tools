@@ -301,6 +301,8 @@ def stage(repo, request, pin, keys):
 def medium_place(config, file):
     """Refuse a file inside a directory of any channel: a live tree is public and may have no other
     files, or the next renewal fails. The directory must exist."""
+    # Nothing or a final slash: found here, not after the channel was renewed.
+    require(str(file) and not str(file).endswith("/"), "the medium needs the name of a new file")
     parent = Path(file).parent.resolve(strict=True)
     for entry in config.values():
         for d in (Path(entry[k]).resolve() for k in ("live", "work", "keys")):
@@ -382,19 +384,19 @@ def receive(config, data, *, renew=None, medium=None):
         fcntl.flock(lock, fcntl.LOCK_EX)
         public_tree(live)
         version = verify(live, channel, pin)
-        if renew:
+        if renew is not None:
             require(version >= 2, "onboarding required")
-        if medium:
+        if medium is not None:
             medium_place(config, medium)
         with tempfile.TemporaryDirectory(dir=work) as tmp:
             candidate = Path(tmp) / "new"
             shutil.copytree(live, candidate)
-            if medium:
+            if medium is not None:
                 sign_online(candidate, pin, keys, MEDIUM_DAYS)
                 require(verify(candidate, channel, pin) == version, "unexpected root")
                 medium_dates(candidate, version)
                 write_medium(candidate, Path(tmp) / "medium")
-            if renew:
+            if renew is not None:
                 # After a medium this signs higher versions, so the channel is always newer than it.
                 sign_online(candidate, pin, keys)
                 require(verify(candidate, channel, pin) == version, "unexpected root")
@@ -414,7 +416,7 @@ def receive(config, data, *, renew=None, medium=None):
                 sync_path(parent)
             # Only now: without the newer versions in the channel, the next renewal would sign the
             # medium's again with other contents, and a client that knows them would refuse that.
-            if medium:
+            if medium is not None:
                 with open(medium, "xb") as file:
                     file.write((Path(tmp) / "medium").read_bytes())
                 sync_path(medium)
