@@ -8,7 +8,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import time
 from unittest import mock
 
 import admin as a
@@ -104,6 +106,63 @@ def test_package(d, version, key):
     refused("no-sums", lambda r: (r / "SHA256SUMS").unlink(), lambda r: (
         f"{r / 'SHA256SUMS'}: missing, so this is not a prepared release",))
     refused("no-recipe", lambda r: shutil.rmtree(r / "recipe"), lambda r: (r / "recipe/package.toml",))
+
+
+def test_medium(d, live, config, name, pin):
+    """An installation medium: metadata for a month, and a channel that is newer than it."""
+    def state(repo):
+        head = a.signed(repo / "repository.json")
+        return head, a.signed(repo / f"metadata/snapshot/{head['snapshot']['version']}.json")
+
+    def days(document):
+        return (document["expires"] - time.time()) / 86400
+
+    def refused(message, file=d / "medium.tar"):
+        before = {path: path.read_bytes() for path in live.rglob("*") if path.is_file()}
+        try:
+            a.receive(config, None, renew=name, medium=file)
+        except (OSError, ValueError) as error:
+            assert message in str(error), error
+        else:
+            raise AssertionError("made a medium: " + message)
+        assert {path: path.read_bytes() for path in live.rglob("*") if path.is_file()} == before
+    known = ["--root", d / "known"]
+    old = state(live)
+    file = d / "medium.tar"
+    # The channel did not get its newer versions, so there is no medium either.
+    with mock.patch.object(a, "exchange", side_effect=OSError("no exchange")):
+        refused("no exchange")
+    assert not file.exists()
+    a.receive(config, None, renew=name, medium=file)
+    refused("exists already")
+    (d / "to-nowhere").symlink_to(d / "nowhere")
+    refused("exists already", d / "to-nowhere")
+
+    medium = d / "medium"
+    with tarfile.open(file) as tar:
+        tar.extractall(medium, filter="data")
+    assert a.verify(medium, name, pin) == a.verify(live, name, pin)
+    for before, there, now in zip(old, state(medium), state(live)):
+        assert (there["version"], now["version"]) == (before["version"] + 1, before["version"] + 2)
+        assert 30.9 < days(there) <= 31
+    assert [round(days(document)) for document in state(live)] == [7, 30]
+    assert a.metadata(medium) == a.metadata(live)
+    assert {path.name for path in medium.iterdir()} == {"metadata", "repository.json"}
+
+    # A system that was installed from the medium goes on with the channel, but not back.
+    shutil.copytree(live / "packages", medium / "packages")
+    spam("repo", "add", name, medium, "--root-sha256", pin, *known)
+    spam("install", "--binary", "slophello@1.0.0", *known)
+    spam("repo", "remove", name, *known)
+    spam("repo", "add", name, live, "--root-sha256", pin, *known)
+    spam("install", "--binary", "slophello@1.0.1", *known)
+    spam("repo", "remove", name, *known)
+    try:
+        spam("repo", "add", name, medium, "--root-sha256", pin, *known)
+    except RuntimeError as error:
+        assert "older" in str(error) or "rollback" in str(error), error
+    else:
+        raise AssertionError("went back to the medium")
 
 
 def test(base, name, sdk, hello):
@@ -223,6 +282,8 @@ def test(base, name, sdk, hello):
     a.receive(config, None, renew=name)
     spam("repo", "update", name, *client)
     assert len(a.metadata(live)) == 4
+    test_medium(d, live, config, name, pin)
+    spam("repo", "update", name, *client)
     for v, signer in (("1.0.1", "second-targets"), ("1.0.0", "targets")):
         a.receive(config, cli("unpublish", offline / signer, f"slophello@{v}", "test withdrawal"))
         spam("repo", "update", name, *client)

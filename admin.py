@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.error
 import urllib.request
@@ -25,6 +26,10 @@ ROLES = ["targets", "snapshot", "timestamp"]
 # beside the package and the recipe, and a comment line in package.toml, which starts like this.
 TEST_ONLY = "TEST-ONLY"
 TEST_ONLY_LINE = "# Only for tests"
+# How many days the snapshot and the timestamp are valid that the receiver signs.
+ONLINE_DAYS = (30, 7)
+# The same on an installation medium: one month (D-284 of Slopinux/slopinux).
+MEDIUM_DAYS = (31, 31)
 
 
 def require(condition, message):
@@ -229,9 +234,9 @@ def decode(data):
     return body
 
 
-def sign_online(repo, pin, keys):
+def sign_online(repo, pin, keys, days=ONLINE_DAYS):
     cmd = [HERE / "spam", "repo", "sign", repo, "--root-sha256", pin]
-    for role, days in [("snapshot", 30), ("timestamp", 7)]:
+    for role, days in zip(("snapshot", "timestamp"), days):
         cmd.extend(["--signing-key", keys / role, *expiry(role, days)])
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, timeout=90)
     require(not (repo / "pending").exists(), "incomplete signatures")
@@ -289,6 +294,22 @@ def stage(repo, request, pin, keys):
             "unreferenced or missing archive")
 
 
+def write_medium(repo, file):
+    """The metadata of a channel for an installation medium, without its packages: every root and
+    what repository.json leads to."""
+    snap = signed(repo / "repository.json")["snapshot"]["version"]
+    targets = signed(repo / f"metadata/snapshot/{snap}.json")["targets"]["version"]
+    names = ["repository.json", f"metadata/snapshot/{snap}.json", f"metadata/targets/{targets}.json",
+             *(path.relative_to(repo).as_posix() for path in (repo / "metadata/root").iterdir())]
+    with tarfile.open(file, "x", format=tarfile.USTAR_FORMAT) as tar:
+        for name in sorted(names):
+            info = tarfile.TarInfo(name)
+            info.size = (repo / name).stat().st_size
+            with (repo / name).open("rb") as content:
+                tar.addfile(info, content)
+    sync_path(file)
+
+
 def exchange(staged, live):
     """Atomically exchange two complete trees on Linux. No copy fallback."""
     import ctypes
@@ -320,7 +341,7 @@ def public_tree(live):
                 rel), "unexpected file in public tree")
 
 
-def receive(config, data, *, renew=None):
+def receive(config, data, *, renew=None, medium=None):
     job = decode(data) if renew is None else None
     channel = job["channel"] if job else renew
     require(channel in CHANNELS, "channel")
@@ -339,10 +360,16 @@ def receive(config, data, *, renew=None):
         version = verify(live, channel, pin)
         if renew:
             require(version >= 2, "onboarding required")
+        require(medium is None or not os.path.lexists(medium), "the medium's file exists already")
         with tempfile.TemporaryDirectory(dir=work) as tmp:
             candidate = Path(tmp) / "new"
             shutil.copytree(live, candidate)
+            if medium:
+                sign_online(candidate, pin, keys, MEDIUM_DAYS)
+                require(verify(candidate, channel, pin) == version, "unexpected root")
+                write_medium(candidate, Path(tmp) / "medium")
             if renew:
+                # After a medium this signs higher versions, so the channel is always newer than it.
                 sign_online(candidate, pin, keys)
                 require(verify(candidate, channel, pin) == version, "unexpected root")
             else:
@@ -359,12 +386,18 @@ def receive(config, data, *, renew=None):
             candidate.rename(backup)
             for parent in (live.parent, work):
                 sync_path(parent)
+            # Only now: without the newer versions in the channel, the next renewal would sign the
+            # medium's again with other contents, and a client that knows them would refuse that.
+            if medium:
+                with open(medium, "xb") as file:
+                    file.write((Path(tmp) / "medium").read_bytes())
+                sync_path(medium)
         return channel
 
 
 def main():
     os.umask(0o077)
-    if sys.argv[1:2] in (["receive"], ["renew"]):
+    if sys.argv[1:2] in (["receive"], ["renew"], ["medium"]):
         require(os.getuid() != 0, "use a dedicated unprivileged user")
         signal.alarm(180)
         config = json.loads(Path("/etc/spam-admin/channels.json").read_text())
@@ -372,9 +405,12 @@ def main():
             require(len(sys.argv) == 2 and os.environ.get("SSH_ORIGINAL_COMMAND") == "submit",
                     "only submit is allowed")
             ch = receive(config, sys.stdin.buffer.read(MAX + 1))
-        else:
+        elif sys.argv[1] == "renew":
             require(len(sys.argv) == 3, "renew CHANNEL")
             ch = receive(config, None, renew=sys.argv[2])
+        else:
+            require(len(sys.argv) == 4, "medium CHANNEL FILE.tar")
+            ch = receive(config, None, renew=sys.argv[2], medium=sys.argv[3])
         print("OK", ch)
         return
     parser = argparse.ArgumentParser()
