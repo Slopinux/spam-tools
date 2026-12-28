@@ -199,10 +199,14 @@ def request(args):
     return json.dumps(body, separators=(",", ":")).encode()
 
 
-def metadata(repo):
+def targets(repo):
     snap = signed(repo / "repository.json")["snapshot"]["version"]
     ver = signed(repo / f"metadata/snapshot/{snap}.json")["targets"]["version"]
-    return signed(repo / f"metadata/targets/{ver}.json")["packages"]
+    return signed(repo / f"metadata/targets/{ver}.json")
+
+
+def metadata(repo):
+    return targets(repo)["packages"]
 
 
 def unique(pairs):
@@ -294,6 +298,26 @@ def stage(repo, request, pin, keys):
             "unreferenced or missing archive")
 
 
+def medium_place(config, file):
+    """Refuse a file inside a directory of any channel: a live tree is public and may have no other
+    files, or the next renewal fails. The directory must exist."""
+    parent = Path(file).parent.resolve(strict=True)
+    for entry in config.values():
+        for d in (Path(entry[k]).resolve() for k in ("live", "work", "keys")):
+            require(d != parent and d not in parent.parents, f"the medium's file would be in {d}, a directory of a channel")
+    require(not os.path.lexists(file), "the medium's file exists already")
+
+
+def medium_dates(repo, root):
+    """SPAM needs all four roles to be valid. The receiver signs two of them for the medium; the
+    other two have the dates that a maintainer gave them."""
+    until = signed(repo / "repository.json")["expires"]
+    for role, document in (("root", signed(repo / f"metadata/root/{root}.json")), ("targets", targets(repo))):
+        dates = [f"{dt.datetime.fromtimestamp(t, dt.timezone.utc):%Y-%m-%d %H:%M:%S} UTC" for t in (document["expires"], until)]
+        require(document["expires"] >= until, f"the channel's {role} expires on {dates[0]}, but the medium must be valid "
+                f"until {dates[1]}: a maintainer must sign {role} again first")
+
+
 def write_medium(repo, file):
     """The metadata of a channel for an installation medium, without its packages: every root and
     what repository.json leads to."""
@@ -360,13 +384,15 @@ def receive(config, data, *, renew=None, medium=None):
         version = verify(live, channel, pin)
         if renew:
             require(version >= 2, "onboarding required")
-        require(medium is None or not os.path.lexists(medium), "the medium's file exists already")
+        if medium:
+            medium_place(config, medium)
         with tempfile.TemporaryDirectory(dir=work) as tmp:
             candidate = Path(tmp) / "new"
             shutil.copytree(live, candidate)
             if medium:
                 sign_online(candidate, pin, keys, MEDIUM_DAYS)
                 require(verify(candidate, channel, pin) == version, "unexpected root")
+                medium_dates(candidate, version)
                 write_medium(candidate, Path(tmp) / "medium")
             if renew:
                 # After a medium this signs higher versions, so the channel is always newer than it.

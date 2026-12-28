@@ -152,6 +152,9 @@ def test_medium(d, live, config, name, pin):
     # A system that was installed from the medium goes on with the channel, but not back.
     shutil.copytree(live / "packages", medium / "packages")
     spam("repo", "add", name, medium, "--root-sha256", pin, *known)
+    # The earliest date of all four roles, as the client sees it.
+    [repository] = spam("repo", "list", *known)
+    assert 30.9 < (repository["expires"] - time.time()) / 86400 <= 31, repository
     spam("install", "--binary", "slophello@1.0.0", *known)
     spam("repo", "remove", name, *known)
     spam("repo", "add", name, live, "--root-sha256", pin, *known)
@@ -163,6 +166,83 @@ def test_medium(d, live, config, name, pin):
         assert "older" in str(error) or "rollback" in str(error), error
     else:
         raise AssertionError("went back to the medium")
+
+
+def test_medium_refusals(d, live, config, name, pin, offline):
+    """No medium that stops working before its month, and none inside a channel's directories.
+    Each case uses a copy of the channel."""
+    def channel(case):
+        """A copy of the channel, and a function that signs one role again, valid for some days."""
+        here = d / case
+        here.mkdir()
+        (here / "work").mkdir(mode=0o700)
+        shutil.copytree(live, here / "live")
+        copied = {name: {**config[name], "live": str(here / "live"), "work": str(here / "work")}}
+
+        def renew(role, days):
+            copy = here / f"signed-{role}-{days}"
+            shutil.copytree(here / "live", copy)
+            data = here / f"{role}-{days}.json"
+            if role == "root":
+                spam("key", "generate", here / "next-root")
+                spam("repo", "rotate-key", copy, "--root-sha256", pin, "--role", "root", "--old", offline / "root.pub",
+                     "--new", here / "next-root.pub", "--signing-key", offline / "second-root", *a.expiry("root", days))
+                request = argparse.Namespace(action="root", channel=name, repo=here / "live", pin=pin,
+                                             envelope=copy / "metadata/root/3.json")
+            else:
+                request = argparse.Namespace(action="sign", channel=name, repo=here / "live", pin=pin,
+                                             key=offline / "second-targets")
+            expiry = a.expiry
+            with mock.patch.object(a, "expiry", lambda part, ordinary: expiry(part, days if part == role else ordinary)):
+                data = a.request(request)
+            a.receive(copied, data)
+        return here, copied, renew
+
+    def refused(here, copied, file, message):
+        def everything():
+            return {path: path.read_bytes() if path.is_file() else None for path in here.rglob("*")}
+        before = everything()
+        try:
+            a.receive(copied, None, renew=name, medium=file)
+        except (OSError, ValueError) as error:
+            assert message in str(error), error
+        else:
+            raise AssertionError(f"made a medium: {file}: {message}")
+        # The lock is all that a refusal may leave, and it is there since the first request.
+        assert everything() == before, message
+
+    for role, other in (("root", "targets"), ("targets", "root")):
+        here, copied, renew = channel(f"short-{role}")
+        renew(role, 30)
+        refused(here, copied, here / "medium.tar", f"{role} expires on ")
+        try:
+            a.receive(copied, None, renew=name, medium=here / "medium.tar")
+        except ValueError as error:
+            assert other not in str(error) and "a maintainer must sign" in str(error), error
+        a.receive(copied, None, renew=name)  # an ordinary renewal still works
+    # Just long enough, and what a client then says about the medium.
+    renew("targets", 32)
+    a.receive(copied, None, renew=name, medium=here / "medium.tar")
+    with tarfile.open(here / "medium.tar") as tar:
+        tar.extractall(here / "medium", filter="data")
+    known = ["--root", here / "known"]
+    spam("repo", "add", name, here / "medium", "--root-sha256", pin, *known)
+    [repository] = spam("repo", "list", *known)
+    assert 30.9 < (repository["expires"] - time.time()) / 86400 <= 31, repository
+
+    here, copied, renew = channel("place")
+    a.receive(copied, None, renew=name)
+    other = here / "other-live"
+    other.mkdir()
+    another = next(channel for channel in a.CHANNELS if channel != name)
+    copied[another] = {"live": str(other), "work": str(here / "other-work"), "keys": str(here / "other-keys")}
+    (here / "alias").symlink_to(here / "live/metadata")
+    (here / "other-alias").symlink_to(other)
+    for place in ("live", "live/metadata", "alias", "alias/..", "work", "other-live", "other-alias"):
+        refused(here, copied, here / place / "medium.tar", "a directory of a channel")
+    refused(here, copied, here / "missing/medium.tar", "No such file or directory")
+    a.receive(copied, None, renew=name)
+    a.receive(copied, None, renew=name, medium=here / "medium.tar")
 
 
 def test(base, name, sdk, hello):
@@ -283,6 +363,7 @@ def test(base, name, sdk, hello):
     spam("repo", "update", name, *client)
     assert len(a.metadata(live)) == 4
     test_medium(d, live, config, name, pin)
+    test_medium_refusals(d, live, config, name, pin, offline)
     spam("repo", "update", name, *client)
     for v, signer in (("1.0.1", "second-targets"), ("1.0.0", "targets")):
         a.receive(config, cli("unpublish", offline / signer, f"slophello@{v}", "test withdrawal"))

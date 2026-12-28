@@ -146,6 +146,14 @@ The file must not exist. It has every root and the current `snapshot`, `targets`
 `repository.json`, but no packages: those are taken from the channel, and SPAM compares their
 SHA-256 with `targets`. Nothing in it is secret.
 
+The command refuses, without any change to the channel:
+
+- a channel whose `root` or `targets` expires within the 31 days. SPAM needs all four roles to be
+  valid, and the server signs only `snapshot` and `timestamp`. A maintainer signs `targets` again
+  with `admin.py sign`, and both with `admin.py rotate-targets`;
+- a file inside a directory of any channel, also through a link. In the public directory it would
+  stop the next renewal.
+
 The command also renews the channel, with higher versions than those on the medium. So a system
 that was installed from the medium accepts the channel later, and a client that knows the
 channel refuses the medium. If the channel could not be renewed, there is no file.
