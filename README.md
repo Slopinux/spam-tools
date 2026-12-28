@@ -67,9 +67,16 @@ supplied programs. It compares bytes, so compiler, linker and toolchain builds
 matter. The original build used `rustc 1.100.1 (20ddd0171 2026-11-25)`,
 GCC 16.2.1 (20260810) and GNU binutils 2.47.
 
-A toolkit from before this version has another `spam` and `spam-trust`, built from
-Slopinux/slopinux. Compare it in a checkout of the commit
-[d5f713d4](https://github.com/Slopinux/spam-tools/tree/d5f713d4).
+Compare an older toolkit in a checkout of the commit that it was made from, because its
+scripts and programs differ:
+
+| Toolkit | Commit |
+| --- | --- |
+| The first one | [d576c075](https://github.com/Slopinux/spam-tools/tree/d576c075f5b937666e336ed0531059baaa91e45a) |
+| With the refusal of packages that are only for tests (#1) | [db4d39da](https://github.com/Slopinux/spam-tools/tree/db4d39da5af63286d02bdb7ba5a3a60abbe730b4) |
+| With `admin.py medium` (#2) | [d5f713d4](https://github.com/Slopinux/spam-tools/tree/d5f713d4fa3c855fe45359f4e0903ccd9c03fbc0) |
+
+Those three build `spam` and `spam-trust` from Slopinux/slopinux.
 Matching bytes establish correspondence to these sources on that toolchain;
 they do not establish that the signing code is secure.
 
