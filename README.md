@@ -43,7 +43,7 @@ Use fresh build directories when changing compilers.
 
 `make check` exercises all four channels in temporary directories. It adds a
 second maintainer, publishes two signed package/recipe pairs, installs and
-verifies them with SPAM, withdraws both versions, rotates keys and renews metadata.
+verifies them with SPAM, makes a medium, withdraws both versions, rotates keys and renews metadata.
 Invalid signatures, missing archives, invalid paths, replays and packages that are
 only for tests must fail without changing live files. The expected rejections print
 diagnostics to stderr.
@@ -131,6 +131,36 @@ Transfer only the signed request back for submission. Run
 `python3 -IB publisher.py send release.json` and verify the new state with an
 independent SPAM client. A stale base requires a fresh download and review.
 The receiver limits requests to 64 MiB including Base64 encoding.
+
+## Metadata for an installation medium
+
+A channel's `timestamp` is valid for 7 days, so an ISO with a plain copy of a channel could
+install nothing after a week. For each ISO the server's operator makes metadata that is valid
+for 31 days, as the user that also renews the channels:
+
+```sh
+python3 -IB admin.py medium core /absolute/path/core-medium.tar
+```
+
+The file must not exist. It has every root and the current `snapshot`, `targets` and
+`repository.json`, but no packages: those are taken from the channel, and SPAM compares their
+SHA-256 with `targets`. Nothing in it is secret.
+
+The command refuses, without any change to the channel:
+
+- a channel whose `root` or `targets` expires within the 31 days. SPAM needs all four roles to be
+  valid, and the server signs only `snapshot` and `timestamp`. A maintainer signs `targets` again
+  with `admin.py sign`, and both with `admin.py rotate-targets`;
+- a file inside a directory of any channel, also through a link. In the public directory it would
+  stop the next renewal.
+
+The command also renews the channel, with higher versions than those on the medium. So a system
+that was installed from the medium accepts the channel later, and a client that knows the
+channel refuses the medium. If the channel could not be renewed, there is no file.
+
+The price: for 31 days instead of 7, somebody who controls the network of a new system can show
+it the channel as it was when the medium was made. The owners accepted one month
+(D-284 in the [decisions](https://github.com/Slopinux/slopinux/blob/main/docs/DECISIONS.md)).
 
 ## Review boundaries
 
